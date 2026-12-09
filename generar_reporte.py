@@ -21,7 +21,7 @@ GRAPH_API_VERSION = "v25.0"
 GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 WA_ACTION = "onsite_conversion.messaging_conversation_started_7d"
 # Subir este numero fuerza a regenerar UNA vez todos los meses del historial.
-BACKFILL_VERSION = "4"
+BACKFILL_VERSION = "5"
 
 
 def get_access_token():
@@ -881,7 +881,18 @@ def build_report(config, token, account_ids, since, chart_until,
     if archive_url:
         archive_dir = output_dir / "archivo"
         archive_dir.mkdir(exist_ok=True, parents=True)
-        slug = kpi_start[:7]
+
+        # Detectar si es semanal (fechas en meses diferentes) o mensual (mismo mes)
+        kpi_start_date = datetime.strptime(kpi_start, "%Y-%m-%d").date()
+        kpi_until_date = datetime.strptime(kpi_until, "%Y-%m-%d").date()
+
+        if kpi_start_date.month != kpi_until_date.month or kpi_start_date.year != kpi_until_date.year:
+            # Es semanal: usar nombre YYYY-MM-DD_a_YYYY-MM-DD.html
+            slug = f"{kpi_start}_a_{kpi_until}"
+        else:
+            # Es mensual: usar nombre YYYY-MM.html
+            slug = kpi_start[:7]
+
         (archive_dir / f"{slug}.html").write_text(html, encoding="utf-8")
         fix_archive_links(archive_dir)
         build_archive_index(archive_dir, config["client_name"], config.get("agency_name", ""), main_filename)

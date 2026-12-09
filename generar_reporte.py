@@ -1,13 +1,9 @@
 """
-Genera el dashboard mensual de Meta Ads de UL Baja (y su historial desde enero).
+Genera el dashboard HTML de International BC a partir de datos reales de Meta Ads.
+Junta los datos de TODAS las cuentas publicitarias listadas en
+config.json ("account_ids").
 
-- Junta los datos de TODAS las cuentas listadas en config.json ("account_ids").
-- Separa los resultados por PROYECTO (The Park / Torre Corporativa Eugenia),
-  segun el nombre de cada campaña (lista "projects" en config.json).
-- El objetivo de cada campaña (whatsapp / formulario / reconocimiento) tambien
-  se deduce del nombre de la campaña.
-
-El token se lee de la variable de entorno META_ACCESS_TOKEN (GitHub Secret).
+El token se lee de la variable de entorno META_ACCESS_TOKEN.
 """
 
 import json
@@ -24,20 +20,9 @@ from jinja2 import Template
 GRAPH_API_VERSION = "v25.0"
 GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 WA_ACTION = "onsite_conversion.messaging_conversation_started_7d"
-CALL_PRIMARY = "click_to_call_native_call_placed"
-CALL_FALLBACK = "click_to_call_call_confirm"
 # Subir este numero fuerza a regenerar UNA vez todos los meses del historial.
-BACKFILL_VERSION = "1"
-OTROS = "Otras campañas"
+BACKFILL_VERSION = "2"
 
-MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
-         "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
-MESES_CORTOS = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul",
-                "Ago", "Sep", "Oct", "Nov", "Dic"]
-PROJECT_COLORS = ["#132A3E", "#E15241", "#1BAF7A", "#EDA100", "#7A8794"]
-
-
-# ----------------------------------------------------------------- utilidades
 
 def get_access_token():
     token = os.environ.get("META_ACCESS_TOKEN")
@@ -52,20 +37,20 @@ def get_account_ids(config):
     return [i if str(i).startswith("act_") else f"act_{i}" for i in ids]
 
 
+def as_list(x):
+    return [x] if isinstance(x, str) else list(x)
+
+
 def chunked(seq, n=50):
     seq = list(seq)
     for i in range(0, len(seq), n):
         yield seq[i:i + n]
 
 
-def money(x):
-    return f"${x:,.2f}"
-
-
 def graph_get_all(url, params, max_pages=20):
-    """GET con paginacion. Si Meta responde con error (ej. falta de permisos
-    sobre una cuenta) lo muestra y DETIENE el reporte, para no publicar
-    numeros incompletos."""
+    """Hace el GET y sigue la paginacion. Si Meta responde con error
+    (ej. falta de permisos sobre una cuenta) lo muestra claro y detiene
+    el reporte, para no publicar numeros incompletos."""
     rows = []
     next_url, next_params = url, params
     page = 1
@@ -84,11 +69,9 @@ def graph_get_all(url, params, max_pages=20):
     return rows
 
 
-# ------------------------------------------------- objetivos y proyectos
-
 def count_actions(actions):
-    """Un solo action_type canonico por metrica (si se suman todos los que
-    dicen "lead" se duplican)."""
+    """Usa solo el action_type canonico de cada metrica (Meta reporta los
+    leads bajo varios nombres y si se suman todos se duplican)."""
     wa, leads = 0, 0
     for a in actions or []:
         t = a.get("action_type", "")
@@ -99,7 +82,12 @@ def count_actions(actions):
     return wa, leads
 
 
+CALL_PRIMARY = "click_to_call_native_call_placed"
+CALL_FALLBACK = "click_to_call_call_confirm"
+
+
 def count_calls(actions):
+    """Llamadas realizadas (campañas con objetivo de llamadas)."""
     primary, fallback = 0, 0
     for a in actions or []:
         t = a.get("action_type", "")
@@ -113,7 +101,7 @@ def count_calls(actions):
 def objective_from_name(name):
     """Objetivo de la campaña segun su nombre (None si el nombre no lo dice)."""
     n = (name or "").lower()
-    if "reconocimiento" in n or "alcance" in n or "awareness" in n:
+    if "reconocimiento" in n or "awareness" in n:
         return "reconocimiento"
     if "llamada" in n:
         return "llamadas"
@@ -124,18 +112,24 @@ def objective_from_name(name):
     return None
 
 
-def project_of(name, projects):
-    """Proyecto de la campaña segun su nombre (lista 'projects' del config)."""
-    n = (name or "").lower()
-    for p in projects:
-        if any(k.lower() in n for k in p.get("keywords", [])):
-            return p["name"]
-    return OTROS
+_diag_seen = set()
+
+
+def diag_calls(name, actions):
+    """Deja en el log las acciones de las campañas de llamadas, para poder
+    verificar que se esta leyendo el tipo de accion correcto."""
+    if "llamada" in (name or "").lower() and name not in _diag_seen:
+        _diag_seen.add(name)
+        found = {a.get("action_type"): a.get("value") for a in (actions or [])
+                 if "call" in a.get("action_type", "")
+                 or "messaging_conversation_started" in a.get("action_type", "")}
+        print(f"  [DIAG llamadas] {name}: {found}")
 
 
 def allocate_results(name, actions, spend):
-    """Asigna resultados y gasto de UNA campaña a un solo canal segun su
-    objetivo (como la columna "Resultados" de Ads Manager).
+    """Asigna los resultados y el gasto de UNA campaña a un solo canal segun
+    su objetivo (como la columna "Resultados" de Ads Manager). Si el nombre
+    no dice el objetivo, se reparte proporcional a lo que genero.
     Regresa (whatsapp, leads, llamadas, gasto_wa, gasto_leads, gasto_llamadas)."""
     wa, leads = count_actions(actions)
     calls = count_calls(actions)
@@ -155,15 +149,68 @@ def allocate_results(name, actions, spend):
             spend * wa / total, spend * leads / total, spend * calls / total)
 
 
+def fetch_range_insights(account_ids, token, since, until):
+    """KPIs de un rango exacto, sumando todas las cuentas. Alcance, gasto y
+    frecuencia salen del total de la cuenta; los resultados (whatsapps,
+    formularios, llamadas) y su costo salen campaña por campaña segun su
+    objetivo. El alcance entre cuentas es una suma aproximada."""
+    tot = {"reach": 0, "spend": 0.0, "impressions": 0,
+           "wa": 0, "leads": 0, "calls": 0,
+           "sp_wa": 0.0, "sp_leads": 0.0, "sp_calls": 0.0}
+    for account_id in as_list(account_ids):
+        url = f"{GRAPH_API_BASE}/{account_id}/insights"
+        rows = graph_get_all(url, {
+            "fields": "reach,spend,impressions,frequency",
+            "time_range": json.dumps({"since": since, "until": until}),
+            "access_token": token,
+        })
+        if rows:
+            row = rows[0]
+            tot["reach"] += int(float(row.get("reach", 0)))
+            tot["spend"] += float(row.get("spend", 0))
+            tot["impressions"] += int(float(row.get("impressions", 0)))
+
+        camp_rows = graph_get_all(url, {
+            "level": "campaign",
+            "fields": "campaign_name,spend,actions",
+            "time_range": json.dumps({"since": since, "until": until}),
+            "limit": 200,
+            "access_token": token,
+        })
+        for row in camp_rows:
+            name = row.get("campaign_name", "")
+            diag_calls(name, row.get("actions"))
+            w, l, c, sw, sl, sc = allocate_results(name, row.get("actions"), float(row.get("spend", 0)))
+            tot["wa"] += w
+            tot["leads"] += l
+            tot["calls"] += c
+            tot["sp_wa"] += sw
+            tot["sp_leads"] += sl
+            tot["sp_calls"] += sc
+
+    freq = (tot["impressions"] / tot["reach"]) if tot["reach"] else 0.0
+    return {
+        "reach": tot["reach"],
+        "spend": round(tot["spend"], 2),
+        "freq": round(freq, 1),
+        "whatsapp": tot["wa"],
+        "leads": tot["leads"],
+        "calls": tot["calls"],
+        "spend_wa": tot["sp_wa"],
+        "spend_leads": tot["sp_leads"],
+        "spend_calls": tot["sp_calls"],
+    }
+
+
 def classify_objective(name, wa_count, lead_count, reach, call_count=0):
-    obj = objective_from_name(name)
-    if obj == "reconocimiento":
+    name_lower = name.lower()
+    if "reconocimiento" in name_lower or "awareness" in name_lower:
         return "Reconocimiento", reach, True
-    if obj == "llamadas":
+    if "llamada" in name_lower:
         return "Llamadas", call_count, False
-    if obj == "whatsapp":
+    if "whatsapp" in name_lower:
         return "Whatsapp", wa_count, False
-    if obj == "formulario":
+    if "formulario" in name_lower or "lead" in name_lower:
         return "Formulario", lead_count, False
     if call_count > max(wa_count, lead_count):
         return "Llamadas", call_count, False
@@ -174,285 +221,146 @@ def classify_objective(name, wa_count, lead_count, reach, call_count=0):
     return "Otro", reach, True
 
 
-# ------------------------------------------------------- consultas a Meta
-
-def fetch_account_totals(account_ids, token, since, until):
-    tot = {"reach": 0, "spend": 0.0, "impressions": 0}
-    for account_id in account_ids:
-        rows = graph_get_all(f"{GRAPH_API_BASE}/{account_id}/insights", {
-            "fields": "reach,spend,impressions",
-            "time_range": json.dumps({"since": since, "until": until}),
-            "access_token": token,
-        })
-        if rows:
-            tot["reach"] += int(float(rows[0].get("reach", 0)))
-            tot["spend"] += float(rows[0].get("spend", 0))
-            tot["impressions"] += int(float(rows[0].get("impressions", 0)))
-    return tot
-
-
-def fetch_campaign_rows(account_ids, token, since, until, monthly=False):
-    rows = []
-    for account_id in account_ids:
+def fetch_campaigns_breakdown(account_ids, token, since, until):
+    """KPI por campaña. Si una campaña tiene el mismo nombre en las dos
+    cuentas, se muestra como una sola fila (suma)."""
+    merged = {}
+    for account_id in as_list(account_ids):
+        url = f"{GRAPH_API_BASE}/{account_id}/insights"
         params = {
             "level": "campaign",
-            "fields": "campaign_id,campaign_name,reach,spend,impressions,actions",
+            "fields": "campaign_name,reach,spend,impressions,actions",
             "time_range": json.dumps({"since": since, "until": until}),
-            "limit": 500,
+            "limit": 200,
             "access_token": token,
         }
-        if monthly:
-            params["time_increment"] = "monthly"
-        for row in graph_get_all(f"{GRAPH_API_BASE}/{account_id}/insights", params):
-            row["_account"] = account_id
-            rows.append(row)
-    return rows
-
-
-def fetch_reach_for_campaigns(ids_by_account, token, since, until):
-    """Alcance SIN duplicar de un grupo de campañas (ej. todas las de un
-    proyecto): se pide a Meta filtrando por esos IDs, porque el alcance de
-    varias campañas no se puede sumar."""
-    tot = {"reach": 0, "impressions": 0}
-    for account_id, ids in ids_by_account.items():
-        if not ids:
-            continue
-        rows = graph_get_all(f"{GRAPH_API_BASE}/{account_id}/insights", {
-            "fields": "reach,impressions",
-            "time_range": json.dumps({"since": since, "until": until}),
-            "filtering": json.dumps([{"field": "campaign.id", "operator": "IN",
-                                      "value": sorted(set(ids))}]),
-            "access_token": token,
-        })
-        if rows:
-            tot["reach"] += int(float(rows[0].get("reach", 0)))
-            tot["impressions"] += int(float(rows[0].get("impressions", 0)))
-    return tot
-
-
-def fetch_range_insights(config, account_ids, token, since, until, detailed=True):
-    """KPIs de un rango. Alcance, gasto y frecuencia: total de la cuenta.
-    Resultados y su costo: campaña por campaña segun su objetivo.
-    Con detailed=True tambien calcula cada proyecto y el reconocimiento."""
-    projects_cfg = config.get("projects", [])
-    acct = fetch_account_totals(account_ids, token, since, until)
-    rows = fetch_campaign_rows(account_ids, token, since, until)
-
-    tot = {"wa": 0, "leads": 0, "calls": 0, "sp_wa": 0.0, "sp_leads": 0.0, "sp_calls": 0.0}
-    proj = {}
-    recog = {"spend": 0.0, "ids": {}}
-
-    def empty_proj():
-        return {"spend": 0.0, "wa": 0, "leads": 0, "calls": 0,
-                "sp_wa": 0.0, "sp_leads": 0.0, "sp_calls": 0.0,
-                "ids": {}, "recog_ids": {}, "recog_spend": 0.0}
-
-    for row in rows:
-        name = row.get("campaign_name", "")
-        spend = float(row.get("spend", 0))
-        w, l, c, sw, sl, sc = allocate_results(name, row.get("actions"), spend)
-        for k, v in (("wa", w), ("leads", l), ("calls", c),
-                     ("sp_wa", sw), ("sp_leads", sl), ("sp_calls", sc)):
-            tot[k] += v
-        p = proj.setdefault(project_of(name, projects_cfg), empty_proj())
-        p["spend"] += spend
-        for k, v in (("wa", w), ("leads", l), ("calls", c),
-                     ("sp_wa", sw), ("sp_leads", sl), ("sp_calls", sc)):
-            p[k] += v
-        p["ids"].setdefault(row["_account"], []).append(row.get("campaign_id"))
-        if objective_from_name(name) == "reconocimiento":
-            recog["spend"] += spend
-            recog["ids"].setdefault(row["_account"], []).append(row.get("campaign_id"))
-            p["recog_spend"] += spend
-            p["recog_ids"].setdefault(row["_account"], []).append(row.get("campaign_id"))
-
-    freq = (acct["impressions"] / acct["reach"]) if acct["reach"] else 0.0
-    result = {
-        "reach": acct["reach"],
-        "spend": round(acct["spend"], 2),
-        "freq": round(freq, 1),
-        "whatsapp": tot["wa"],
-        "leads": tot["leads"],
-        "calls": tot["calls"],
-        "spend_wa": tot["sp_wa"],
-        "spend_leads": tot["sp_leads"],
-        "spend_calls": tot["sp_calls"],
-        "campaign_rows": rows,
-        "projects": [],
-        "recog_spend": recog["spend"],
-        "recog_reach": 0,
-    }
-    if not detailed:
-        return result
-
-    if recog["spend"] > 0:
-        result["recog_reach"] = fetch_reach_for_campaigns(recog["ids"], token, since, until)["reach"]
-
-    order = [p["name"] for p in projects_cfg] + [OTROS]
-    for pname in order:
-        p = proj.get(pname)
-        if not p or p["spend"] <= 0:
-            continue
-        r = fetch_reach_for_campaigns(p["ids"], token, since, until)
-        recog_reach = 0
-        if p["recog_spend"] > 0:
-            recog_reach = fetch_reach_for_campaigns(p["recog_ids"], token, since, until)["reach"]
-        result["projects"].append({
-            "name": pname,
-            "spend": p["spend"],
-            "reach": r["reach"],
-            "freq": (r["impressions"] / r["reach"]) if r["reach"] else 0.0,
-            "whatsapp": p["wa"],
-            "leads": p["leads"],
-            "calls": p["calls"],
-            "cost_wa": (p["sp_wa"] / p["wa"]) if p["wa"] else None,
-            "cost_lead": (p["sp_leads"] / p["leads"]) if p["leads"] else None,
-            "cost_call": (p["sp_calls"] / p["calls"]) if p["calls"] else None,
-            "recog_spend": p["recog_spend"],
-            "recog_reach": recog_reach,
-            "cost_1000": (p["recog_spend"] / recog_reach * 1000) if recog_reach else None,
-        })
-    return result
-
-
-def build_campaigns_breakdown(rows, projects_cfg):
-    """Tabla por campaña (reutiliza las filas ya descargadas)."""
-    merged = {}
-    for row in rows:
-        name = row.get("campaign_name", "")
-        m = merged.setdefault(name, {"reach": 0, "spend": 0.0, "impr": 0, "wa": 0, "leads": 0, "calls": 0})
-        wa, leads = count_actions(row.get("actions"))
-        m["reach"] += int(float(row.get("reach", 0)))
-        m["spend"] += float(row.get("spend", 0))
-        m["impr"] += int(float(row.get("impressions", 0)))
-        m["wa"] += wa
-        m["leads"] += leads
-        m["calls"] += count_calls(row.get("actions"))
+        for row in graph_get_all(url, params):
+            name = row.get("campaign_name", "")
+            m = merged.setdefault(name, {"reach": 0, "spend": 0.0, "impr": 0, "wa": 0, "leads": 0, "calls": 0})
+            wa, leads = count_actions(row.get("actions"))
+            m["reach"] += int(float(row.get("reach", 0)))
+            m["spend"] += float(row.get("spend", 0))
+            m["impr"] += int(float(row.get("impressions", 0)))
+            m["wa"] += wa
+            m["leads"] += leads
+            m["calls"] += count_calls(row.get("actions"))
 
     campaigns = []
     for name, m in merged.items():
-        if m["spend"] <= 0:
-            continue
         reach = m["reach"]
         spend = round(m["spend"], 2)
         freq = round(m["impr"] / reach, 1) if reach else 0.0
         objetivo, resultado, es_awareness = classify_objective(name, m["wa"], m["leads"], reach, m["calls"])
-        if es_awareness:
-            costo = f"{money(spend / reach * 1000)} x 1,000 pers." if reach else "N/A"
-            resultado_txt = f"{resultado:,} pers."
-        else:
-            costo = money(spend / resultado) if resultado else "N/A"
-            resultado_txt = f"{resultado:,}"
+        cost_per_result = (spend / resultado) if (resultado and not es_awareness) else None
         campaigns.append({
             "name": name,
-            "proyecto": project_of(name, projects_cfg),
             "objetivo": objetivo,
+            "es_awareness": es_awareness,
             "reach": f"{reach:,}",
-            "spend": f"{money(spend)} MXN",
+            "spend": f"${spend:,.2f} MXN",
             "freq": f"{freq:.1f}",
-            "resultado": resultado_txt,
-            "costo_resultado": costo,
+            "resultado": f"{resultado:,}",
+            "costo_resultado": f"${cost_per_result:,.2f}" if cost_per_result else "N/A",
             "_spend_raw": spend,
         })
+
     campaigns.sort(key=lambda c: c["_spend_raw"], reverse=True)
     return campaigns
 
 
-def month_label(key, multi_year):
-    d = datetime.strptime(key, "%Y-%m-%d")
-    lab = MESES_CORTOS[d.month - 1]
-    return f"{lab} {d.year % 100:02d}" if multi_year else lab
-
-
-def fetch_monthly_insights(config, account_ids, token, since, until):
-    """Historico mes a mes: alcance/gasto/frecuencia de la cuenta y
-    resultados por objetivo y por proyecto."""
-    projects_cfg = config.get("projects", [])
+def fetch_monthly_insights(account_ids, token, since, until):
+    """Historico mes a mes, sumando todas las cuentas. Alcance, gasto y
+    frecuencia del total de la cuenta; resultados por objetivo de campaña."""
     by_month = {}
 
-    def bucket(key):
-        return by_month.setdefault(key, {"reach": 0, "spend": 0.0, "impr": 0,
-                                         "wa": 0, "leads": 0, "calls": 0, "proj": {}})
+    def month_bucket(key):
+        return by_month.setdefault(
+            key, {"reach": 0, "spend": 0.0, "impr": 0, "wa": 0, "leads": 0, "calls": 0})
 
-    time_range = json.dumps({"since": since, "until": until})
-    for account_id in account_ids:
-        for row in graph_get_all(f"{GRAPH_API_BASE}/{account_id}/insights", {
-            "fields": "reach,spend,impressions",
+    for account_id in as_list(account_ids):
+        url = f"{GRAPH_API_BASE}/{account_id}/insights"
+        time_range = json.dumps({"since": since, "until": until})
+        for row in graph_get_all(url, {
+            "fields": "reach,spend,impressions,frequency",
             "time_increment": "monthly",
             "time_range": time_range,
             "access_token": token,
         }):
-            m = bucket(row["date_start"])
+            m = month_bucket(row["date_start"])
             m["reach"] += int(float(row.get("reach", 0)))
             m["spend"] += float(row.get("spend", 0))
             m["impr"] += int(float(row.get("impressions", 0)))
 
-    for row in fetch_campaign_rows(account_ids, token, since, until, monthly=True):
-        m = bucket(row["date_start"])
-        name = row.get("campaign_name", "")
-        w, l, c, _, _, _ = allocate_results(name, row.get("actions"), float(row.get("spend", 0)))
-        m["wa"] += w
-        m["leads"] += l
-        m["calls"] += c
-        pname = project_of(name, projects_cfg)
-        m["proj"][pname] = m["proj"].get(pname, 0) + w + l + c
+        for row in graph_get_all(url, {
+            "level": "campaign",
+            "fields": "campaign_name,spend,actions",
+            "time_increment": "monthly",
+            "time_range": time_range,
+            "limit": 500,
+            "access_token": token,
+        }):
+            m = month_bucket(row["date_start"])
+            w, l, c, _, _, _ = allocate_results(
+                row.get("campaign_name", ""), row.get("actions"), float(row.get("spend", 0)))
+            m["wa"] += w
+            m["leads"] += l
+            m["calls"] += c
 
-    keys = sorted(k for k in by_month if by_month[k]["spend"] > 0)
-    multi_year = len({k[:4] for k in keys}) > 1
-    out = {"months": [month_label(k, multi_year) for k in keys],
-           "reach": [], "spend": [], "freq": [], "whatsapp": [], "leads": [], "calls": []}
-    for k in keys:
-        m = by_month[k]
-        out["reach"].append(m["reach"])
-        out["spend"].append(round(m["spend"], 2))
-        out["freq"].append(round(m["impr"] / m["reach"], 1) if m["reach"] else 0.0)
-        out["whatsapp"].append(m["wa"])
-        out["leads"].append(m["leads"])
-        out["calls"].append(m["calls"])
+    months, reach, spend, freq, whatsapp, leads, calls = [], [], [], [], [], [], []
+    for key in sorted(by_month):
+        m = by_month[key]
+        months.append(datetime.strptime(key, "%Y-%m-%d").strftime("%b"))
+        reach.append(m["reach"])
+        spend.append(round(m["spend"], 2))
+        freq.append(round(m["impr"] / m["reach"], 1) if m["reach"] else 0.0)
+        whatsapp.append(m["wa"])
+        leads.append(m["leads"])
+        calls.append(m["calls"])
 
-    names = [p["name"] for p in projects_cfg] + [OTROS]
-    series = []
-    for i, pname in enumerate(names):
-        data = [by_month[k]["proj"].get(pname, 0) for k in keys]
-        if any(data):
-            series.append({"label": pname, "data": data,
-                           "backgroundColor": PROJECT_COLORS[i % len(PROJECT_COLORS)],
-                           "borderRadius": 4})
-    out["projects_series"] = series
-    return out
+    return {"months": months, "reach": reach, "spend": spend,
+            "freq": freq, "whatsapp": whatsapp, "leads": leads, "calls": calls}
 
-
-# ------------------------------------------------------- anuncios top
 
 def fetch_video_thumbnail(video_id, token):
-    resp = requests.get(f"{GRAPH_API_BASE}/{video_id}",
-                        params={"fields": "thumbnails", "access_token": token}, timeout=30)
+    url = f"{GRAPH_API_BASE}/{video_id}"
+    params = {"fields": "thumbnails", "access_token": token}
+    resp = requests.get(url, params=params, timeout=30)
     if not resp.ok:
         return None
     thumbs = resp.json().get("thumbnails", {}).get("data", [])
     if not thumbs:
         return None
-    return max(thumbs, key=lambda t: t.get("width", 0)).get("uri")
+    best = max(thumbs, key=lambda t: t.get("width", 0))
+    return best.get("uri")
 
 
 def fetch_boosted_post_media(post_id, token):
-    resp = requests.get(f"{GRAPH_API_BASE}/{post_id}", params={
+    url = f"{GRAPH_API_BASE}/{post_id}"
+    params = {
         "fields": "full_picture,attachments{media_type,media,url}",
         "access_token": token,
-    }, timeout=30)
+    }
+    resp = requests.get(url, params=params, timeout=30)
     if not resp.ok:
         return None
+
     data = resp.json()
-    for att in data.get("attachments", {}).get("data", []):
-        src = att.get("media", {}).get("image", {}).get("src")
-        if src:
-            return src
-    return data.get("full_picture")
+    attachments = data.get("attachments", {}).get("data", [])
+    for att in attachments:
+        media = att.get("media", {})
+        image = media.get("image", {})
+        if image.get("src"):
+            return image["src"]
+
+    if data.get("full_picture"):
+        return data["full_picture"]
+
+    return None
 
 
 def download_and_embed_image(url):
-    """Descarga la imagen y la guarda en base64 dentro del HTML, porque los
-    links de imagenes de Meta caducan."""
+    """Descarga la imagen y la incrusta en base64 para que no se rompa
+    cuando el link de Meta expire."""
     if not url or url.startswith("data:"):
         return url
     try:
@@ -477,34 +385,53 @@ def load_manual_image(prefix, index):
     return None
 
 
-def fetch_ad_level_metrics(account_ids, token, since, until):
+def fetch_ad_level_metrics(account_ids, token, date_preset=None, since=None, until=None,
+                           attribution_windows=None):
+    """Una fila por anuncio, juntando todas las cuentas."""
     rows = []
-    for account_id in account_ids:
-        rows.extend(graph_get_all(f"{GRAPH_API_BASE}/{account_id}/insights", {
+    for account_id in as_list(account_ids):
+        url = f"{GRAPH_API_BASE}/{account_id}/insights"
+        params = {
             "level": "ad",
             "fields": "ad_id,ad_name,campaign_id,campaign_name,reach,spend,actions",
-            "time_range": json.dumps({"since": since, "until": until}),
             "limit": 200,
             "access_token": token,
-        }))
+        }
+        if since and until:
+            params["time_range"] = json.dumps({"since": since, "until": until})
+        else:
+            params["date_preset"] = date_preset or "last_month"
+        if attribution_windows:
+            params["action_attribution_windows"] = ",".join(attribution_windows)
+        rows.extend(graph_get_all(url, params))
     return rows
 
 
 def fetch_current_campaign_names(token, campaign_ids):
+    if not campaign_ids:
+        return {}
     result = {}
     for chunk in chunked(campaign_ids, 50):
-        resp = requests.get(f"{GRAPH_API_BASE}/", params={
-            "ids": ",".join(str(c) for c in chunk), "fields": "name", "access_token": token,
-        }, timeout=30)
+        url = f"{GRAPH_API_BASE}/"
+        params = {
+            "ids": ",".join(str(c) for c in chunk),
+            "fields": "name",
+            "access_token": token,
+        }
+        resp = requests.get(url, params=params, timeout=30)
         resp.raise_for_status()
-        result.update({cid: info.get("name", cid) for cid, info in resp.json().items()})
+        data = resp.json()
+        result.update({cid: info.get("name", cid) for cid, info in data.items()})
     return result
 
 
-def fetch_ads_creative_info(token, ad_ids):
+def fetch_ads_creative_info(account_ids, token, ad_ids):
+    if not ad_ids:
+        return {}
     result = {}
     for chunk in chunked(ad_ids, 50):
-        resp = requests.get(f"{GRAPH_API_BASE}/", params={
+        url = f"{GRAPH_API_BASE}/"
+        params = {
             "ids": ",".join(chunk),
             "fields": (
                 "name,creative{id,thumbnail_url.width(1080).height(1350),body,"
@@ -512,14 +439,16 @@ def fetch_ads_creative_info(token, ad_ids):
                 "asset_feed_spec{images{url},videos{video_id,thumbnail_url}}}"
             ),
             "access_token": token,
-        }, timeout=30)
+        }
+        resp = requests.get(url, params=params, timeout=30)
         resp.raise_for_status()
         result.update(resp.json())
     return result
 
 
 def enrich_ad(ad, creative_by_id, prefix, i, token):
-    creative = creative_by_id.get(ad["best_ad_id"], {}).get("creative", {})
+    info = creative_by_id.get(ad["best_ad_id"], {})
+    creative = info.get("creative", {})
     image = creative.get("image_url") or creative.get("thumbnail_url", "")
     video_id = creative.get("object_story_spec", {}).get("video_data", {}).get("video_id")
     afs = creative.get("asset_feed_spec", {})
@@ -535,25 +464,35 @@ def enrich_ad(ad, creative_by_id, prefix, i, token):
     if manual:
         image = manual
     elif video_id:
-        image = fetch_video_thumbnail(video_id, token) or image
+        better = fetch_video_thumbnail(video_id, token)
+        if better:
+            image = better
     elif story_id:
-        image = fetch_boosted_post_media(story_id, token) or image
+        better = fetch_boosted_post_media(story_id, token)
+        if better:
+            image = better
 
     ad["name"] = (creative.get("body") or ad["name"])[:90]
     ad["format"] = (creative.get("object_type") or "ANUNCIO").upper()
     ad["thumbnail_url"] = download_and_embed_image(image)
     ad["reach"] = f"{ad['reach']:,}"
-    ad["spend"] = f"{money(ad['spend'])} MXN"
+    ad["spend"] = f"${ad['spend']:,.2f} MXN"
     ad["whatsapp"] = f"{ad['whatsapp']:,}"
     ad["leads"] = f"{ad['leads']:,}"
     ad["calls"] = f"{ad.get('calls', 0):,}"
     return ad
 
 
-def fetch_top_ad_per_campaign(account_ids, token, since, until, projects_cfg, top_n=3):
-    rows = fetch_ad_level_metrics(account_ids, token, since, until)
+def fetch_top_ad_per_campaign(account_ids, token, since=None, until=None,
+                              date_preset="last_month", attribution_windows=None,
+                              top_n=3):
+    rows = fetch_ad_level_metrics(
+        account_ids, token, date_preset=date_preset, since=since, until=until,
+        attribution_windows=attribution_windows,
+    )
 
-    grouped, campaign_totals = {}, {}
+    grouped = {}
+    campaign_totals = {}
     for row in rows:
         campaign_id = row.get("campaign_id") or row.get("campaign_name", "sin_campaña")
         campaign_name = row.get("campaign_name", "Sin campaña")
@@ -563,8 +502,9 @@ def fetch_top_ad_per_campaign(account_ids, token, since, until, projects_cfg, to
         wa_count, lead_count = count_actions(row.get("actions"))
         call_count = count_calls(row.get("actions"))
 
-        ct = campaign_totals.setdefault(campaign_id, {"reach": 0, "spend": 0.0, "whatsapp": 0,
-                                                      "leads": 0, "calls": 0, "nombres": {}})
+        ct = campaign_totals.setdefault(
+            campaign_id, {"reach": 0, "spend": 0.0, "whatsapp": 0, "leads": 0, "calls": 0, "nombres": {}}
+        )
         ct["reach"] += reach
         ct["spend"] += spend
         ct["whatsapp"] += wa_count
@@ -572,11 +512,24 @@ def fetch_top_ad_per_campaign(account_ids, token, since, until, projects_cfg, to
         ct["calls"] += call_count
         ct["nombres"][campaign_name] = ct["nombres"].get(campaign_name, 0) + spend
 
-        normalized = re.sub(r"\s*-\s*copia(\s*\d+)?\s*$", "", ad_name, flags=re.IGNORECASE).strip().lower()
-        key = (campaign_id, normalized or ad_name.strip() or row.get("ad_id"))
-        g = grouped.setdefault(key, {"campaign_id": campaign_id, "name": ad_name, "reach": 0,
-                                     "spend": 0.0, "whatsapp": 0, "leads": 0, "calls": 0,
-                                     "best_ad_id": row.get("ad_id"), "best_reach": -1})
+        normalized_name = re.sub(
+            r"\s*-\s*copia(\s*\d+)?\s*$", "", ad_name, flags=re.IGNORECASE
+        ).strip().lower()
+        key = (campaign_id, normalized_name or ad_name.strip() or row.get("ad_id"))
+
+        if key not in grouped:
+            grouped[key] = {
+                "campaign_id": campaign_id,
+                "name": ad_name,
+                "reach": 0,
+                "spend": 0.0,
+                "whatsapp": 0,
+                "leads": 0,
+                "calls": 0,
+                "best_ad_id": row.get("ad_id"),
+                "best_reach": -1,
+            }
+        g = grouped[key]
         g["reach"] += reach
         g["spend"] += spend
         g["whatsapp"] += wa_count
@@ -586,163 +539,221 @@ def fetch_top_ad_per_campaign(account_ids, token, since, until, projects_cfg, to
             g["best_reach"] = reach
             g["best_ad_id"] = row.get("ad_id")
 
-    names = fetch_current_campaign_names(token, list(campaign_totals.keys()))
+    campaign_display_names = fetch_current_campaign_names(token, list(campaign_totals.keys()))
 
-    winners = {}
+    winners_by_campaign = {}
     for campaign_id, totals in campaign_totals.items():
-        if totals["spend"] <= 0:
-            continue
-        current_name = names.get(campaign_id) or max(totals["nombres"], key=totals["nombres"].get)
+        current_name = campaign_display_names.get(campaign_id) or max(totals["nombres"], key=totals["nombres"].get)
+
         objetivo, _, es_awareness = classify_objective(
-            current_name, totals["whatsapp"], totals["leads"], totals["reach"], totals["calls"])
-        metric_key = ("reach" if es_awareness else
-                      {"Whatsapp": "whatsapp", "Llamadas": "calls"}.get(objetivo, "leads"))
-        ads = [dict(a) for a in grouped.values() if a["campaign_id"] == campaign_id]
-        ads.sort(key=lambda a: a[metric_key], reverse=True)
-        top = ads[:top_n]
+            current_name, totals["whatsapp"], totals["leads"], totals["reach"], totals["calls"]
+        )
+        if es_awareness:
+            metric_key = "reach"
+        elif objetivo == "Whatsapp":
+            metric_key = "whatsapp"
+        elif objetivo == "Llamadas":
+            metric_key = "calls"
+        else:
+            metric_key = "leads"
+
+        ads_in_campaign = [dict(a) for a in grouped.values() if a["campaign_id"] == campaign_id]
+        ads_in_campaign.sort(key=lambda a: a[metric_key], reverse=True)
+        top = ads_in_campaign[:top_n]
         for ad in top:
             ad["objetivo"] = objetivo
-        winners[campaign_id] = top
+            ad["metric_key"] = metric_key
+        winners_by_campaign[campaign_id] = top
 
-    winner_ids = list({a["best_ad_id"] for ads in winners.values() for a in ads if a.get("best_ad_id")})
-    creative_by_id = fetch_ads_creative_info(token, winner_ids)
+    all_winners = [ad for ads in winners_by_campaign.values() for ad in ads]
+    winner_ids = list({a["best_ad_id"] for a in all_winners if a.get("best_ad_id")})
+    creative_by_id = fetch_ads_creative_info(account_ids, token, winner_ids)
 
-    by_theme, i = {}, 1
-    for campaign_id, ads in winners.items():
-        campaign_name = names.get(campaign_id, str(campaign_id))
+    result_by_theme = {}
+    i = 1
+    for campaign_id, ads in winners_by_campaign.items():
+        campaign_name = campaign_display_names.get(campaign_id, str(campaign_id))
         enriched = [enrich_ad(ad, creative_by_id, "campaign", i + idx, token) for idx, ad in enumerate(ads)]
+        for idx, ad in enumerate(enriched):
+            ad["_manual_index"] = i + idx
         i += len(ads)
         if not enriched:
             continue
-        # Se agrupa por proyecto; si la campaña no tiene proyecto, por su nombre sin el objetivo.
-        theme = project_of(campaign_name, projects_cfg)
-        if theme == OTROS:
-            theme = re.sub(r"\b(whatsapp|formulario|reconocimiento|alcance|awareness|leads?)\b",
-                           "", campaign_name, flags=re.IGNORECASE)
-            theme = re.sub(r"[/\-_|]+", " ", theme)
-            theme = re.sub(r"\s+", " ", theme).strip(" /-")
-        key = theme.lower() or campaign_name.lower()
-        by_theme.setdefault(key, {"campaign_name": theme or campaign_name, "ads": []})["ads"].extend(enriched)
-    return list(by_theme.values())
+        theme = re.sub(
+            r"\b(whatsapp|formulario|reconocimiento|awareness|leads?)\b",
+            "", campaign_name, flags=re.IGNORECASE,
+        )
+        theme = re.sub(r"[/\-]+", " ", theme)
+        theme = re.sub(r"\s+", " ", theme).strip(" /-")
+        theme_key = theme.lower() or campaign_name.lower()
+        if theme_key not in result_by_theme:
+            result_by_theme[theme_key] = {"campaign_name": theme or campaign_name, "ads": []}
+        result_by_theme[theme_key]["ads"].extend(enriched)
+
+    final = list(result_by_theme.values())
+    print("  Top por campaña:")
+    for group in final:
+        for ad in group["ads"]:
+            idx = ad.get("_manual_index", "?")
+            print(f"    [{group['campaign_name']}] campaign_{idx} | {ad['format']} | {ad['name'][:40]}")
+    return final
 
 
-# ------------------------------------------------------------- insights
+def fetch_top_ads(account_ids, token, date_preset="last_month", since=None, until=None,
+                  limit=3, attribution_windows=None):
+    rows = fetch_ad_level_metrics(
+        account_ids, token, date_preset=date_preset, since=since, until=until,
+        attribution_windows=attribution_windows,
+    )
 
-def pct_change(prev, cur):
-    return round((cur - prev) / prev * 100, 1)
+    grouped = {}
+    for row in rows:
+        reach = int(float(row.get("reach", 0)))
+        spend = round(float(row.get("spend", 0)), 2)
+        ad_name = row.get("ad_name", "")
+        ad_id = row.get("ad_id")
+        wa_count, lead_count = count_actions(row.get("actions"))
+
+        normalized_name = re.sub(
+            r"\s*-\s*copia(\s*\d+)?\s*$", "", ad_name, flags=re.IGNORECASE
+        ).strip().lower()
+        key = normalized_name or ad_name.strip() or ad_id
+
+        if key not in grouped:
+            grouped[key] = {
+                "name": ad_name,
+                "reach": 0,
+                "spend": 0.0,
+                "whatsapp": 0,
+                "leads": 0,
+                "best_ad_id": ad_id,
+                "best_reach": -1,
+            }
+        g = grouped[key]
+        g["reach"] += reach
+        g["spend"] += spend
+        g["whatsapp"] += wa_count
+        g["leads"] += lead_count
+        if reach > g["best_reach"]:
+            g["best_reach"] = reach
+            g["best_ad_id"] = ad_id
+
+    all_ads = list(grouped.values())
+
+    candidatos_wa = sorted(
+        [dict(a) for a in all_ads if a["whatsapp"] > 0],
+        key=lambda a: a["whatsapp"], reverse=True,
+    )[:limit]
+    candidatos_leads = sorted(
+        [dict(a) for a in all_ads if a["leads"] > 0],
+        key=lambda a: a["leads"], reverse=True,
+    )[:limit]
+
+    winner_ids = list({a["best_ad_id"] for a in (candidatos_wa + candidatos_leads) if a["best_ad_id"]})
+    creative_by_id = fetch_ads_creative_info(account_ids, token, winner_ids)
+
+    top_whatsapp = [enrich_ad(ad, creative_by_id, "wa", i, token) for i, ad in enumerate(candidatos_wa, start=1)]
+    top_leads = [enrich_ad(ad, creative_by_id, "leads", i, token) for i, ad in enumerate(candidatos_leads, start=1)]
+
+    print("  Top Whatsapps:", ", ".join(f"{a['name'][:30]} ({a['whatsapp']})" for a in top_whatsapp) or "(ninguno)")
+    print("  Top Formularios:", ", ".join(f"{a['name'][:30]} ({a['leads']})" for a in top_leads) or "(ninguno)")
+
+    return {"whatsapp": top_whatsapp, "leads": top_leads}
 
 
-def build_insights(current, previous):
+def build_insights(current, previous, top_ads=None):
     insights = []
     r_prev, r_cur = previous["reach"], current["reach"]
-    res_prev = previous["whatsapp"] + previous["leads"] + previous["calls"]
-    res_cur = current["whatsapp"] + current["leads"] + current["calls"]
-    sp_res_prev = previous["spend_wa"] + previous["spend_leads"] + previous["spend_calls"]
-    sp_res_cur = current["spend_wa"] + current["spend_leads"] + current["spend_calls"]
+    s_prev, s_cur = previous["spend"], current["spend"]
+    leads_prev = previous["whatsapp"] + previous["leads"] + previous.get("calls", 0)
+    leads_cur = current["whatsapp"] + current["leads"] + current.get("calls", 0)
 
-    if r_prev and r_cur:
-        p = pct_change(r_prev, r_cur)
-        insights.append(f"El alcance {'subió' if p >= 0 else 'bajó'} {abs(p)}% contra el mes anterior "
-                        f"({r_prev:,} → {r_cur:,} personas).")
+    if r_prev:
+        pct = round((r_cur - r_prev) / r_prev * 100, 1)
+        direction = "subió" if pct >= 0 else "cayó"
+        insights.append(f"El alcance {direction} {abs(pct)}% respecto al periodo anterior ({r_prev:,} → {r_cur:,}).")
     elif r_cur:
-        insights.append(f"Se alcanzaron (semana) {r_cur:,} personas este mes (no hay mes anterior para comparar).")
+        insights.append(f"Se alcanzaron {r_cur:,} personas en este periodo (no hay periodo anterior comparable).")
 
-    if res_prev and res_cur:
-        p = pct_change(res_prev, res_cur)
-        insights.append(f"Los resultados (whatsapps + formularios) {'aumentaron' if p >= 0 else 'bajaron'} "
-                        f"{abs(p)}% contra el mes anterior ({res_prev} → {res_cur}).")
-    elif res_cur:
-        insights.append(f"Se generaron (semana) {res_cur} resultados (whatsapps + formularios) este mes.")
+    if leads_prev:
+        pct = round((leads_cur - leads_prev) / leads_prev * 100, 1)
+        direction = "aumentaron" if pct >= 0 else "cayeron"
+        insights.append(f"Los resultados totales (whatsapp + formularios + llamadas) {direction} {abs(pct)}% respecto al periodo anterior ({leads_prev} → {leads_cur}).")
+    elif leads_cur:
+        insights.append(f"Se generaron {leads_cur} resultados totales (whatsapp + formularios + llamadas) en este periodo.")
 
-    if res_cur and sp_res_cur:
-        cpr = sp_res_cur / res_cur
-        line = f"El costo promedio por resultado fue de {money(cpr)} MXN"
-        if res_prev and sp_res_prev:
-            cpr_prev = sp_res_prev / res_prev
-            p = pct_change(cpr_prev, cpr)
-            line += f", {abs(p)}% {'más caro' if p >= 0 else 'más barato'} que el mes anterior ({money(cpr_prev)} MXN)."
+    if leads_cur and s_cur:
+        cpl_cur = s_cur / leads_cur
+        line = f"El costo promedio por resultado (whatsapp, formulario o llamada) fue de ${cpl_cur:,.2f} MXN"
+        if leads_prev and s_prev:
+            cpl_prev = s_prev / leads_prev
+            pct = round((cpl_cur - cpl_prev) / cpl_prev * 100, 1)
+            direction = "más caro" if pct >= 0 else "más barato"
+            line += f", {abs(pct)}% {direction} que el periodo anterior (${cpl_prev:,.2f} MXN)."
         else:
             line += "."
         insights.append(line)
 
-    projs = [p for p in current.get("projects", []) if p["name"] != OTROS]
-    for p in projs:
-        partes = []
-        if p["whatsapp"]:
-            partes.append(f"{p['whatsapp']:,} whatsapps (a {money(p['cost_wa'])} c/u)")
-        if p["leads"]:
-            partes.append(f"{p['leads']:,} formularios (a {money(p['cost_lead'])} c/u)")
-        if p["recog_reach"]:
-            partes.append(f"{p['recog_reach']:,} personas con reconocimiento "
-                          f"(a {money(p['cost_1000'])} por cada 1,000)")
-        if partes:
-            insights.append(f"{p['name']}: invirtió {money(p['spend'])} MXN y generó " + ", ".join(partes) + ".")
+    if leads_cur:
+        canales = [("Whatsapp", current["whatsapp"]), ("formularios", current["leads"]),
+                   ("llamadas", current.get("calls", 0))]
+        canales = [(n, v) for n, v in canales if v > 0]
+        partes = [f"{round(v / leads_cur * 100)}% de {n}" for n, v in canales]
+        dominante = max(canales, key=lambda x: x[1])[0]
+        insights.append("Los resultados se repartieron así: " + ", ".join(partes)
+                        + f". El canal dominante este periodo fue {dominante}.")
 
-    if len(projs) >= 2:
-        con_res = [p for p in projs if p["whatsapp"] + p["leads"] > 0]
-        if len(con_res) >= 2:
-            top = max(con_res, key=lambda p: p["whatsapp"] + p["leads"])
-            total = sum(p["whatsapp"] + p["leads"] for p in con_res)
-            share = round((top["whatsapp"] + top["leads"]) / total * 100)
-            insights.append(f"{top['name']} concentró el {share}% de los resultados del mes.")
+    if top_ads:
+        wa_winner = top_ads.get("whatsapp") or []
+        leads_winner = top_ads.get("leads") or []
+        if wa_winner:
+            insights.append(f'El anuncio con más conversaciones de Whatsapp fue "{wa_winner[0]["name"][:60]}" ({wa_winner[0]["whatsapp"]} conversaciones).')
+        if leads_winner:
+            insights.append(f'El anuncio con más formularios fue "{leads_winner[0]["name"][:60]}" ({leads_winner[0]["leads"]} formularios).')
 
-    return insights or ["Sin cambios significativos respecto al mes anterior."]
+    return insights or ["Sin cambios significativos respecto al periodo anterior."]
 
-
-# ------------------------------------------------------------- historial
 
 def fix_archive_links(archive_dir):
-    """Las copias de archivo/ viven una carpeta mas adentro: ajusta sus
-    links relativos. Es seguro correrla varias veces."""
+    """Las copias guardadas en archivo/ viven una carpeta mas adentro que el
+    reporte principal, asi que sus links relativos hay que ajustarlos.
+    Es seguro correrla varias veces (no cambia lo que ya esta arreglado)."""
     for f in archive_dir.glob("*.html"):
         if f.name == "index.html" or f.name.startswith("_"):
             continue
         text = f.read_text(encoding="utf-8")
-        fixed = text.replace('href="archivo/index.html"', 'href="index.html"')
+        fixed = (
+            text.replace('href="archivo/index.html"', 'href="index.html"')
+                .replace('href="international-bc-detalle.html"', 'href="../international-bc-detalle.html"')
+        )
         if fixed != text:
             f.write_text(fixed, encoding="utf-8")
 
 
-def build_archive_index(archive_dir, client_name, main_filename):
-    archivos = sorted((f for f in archive_dir.glob("*.html")
-                       if f.name != "index.html" and not f.name.startswith("_")), reverse=True)
-    
-    # Separar en semanal (nov+) y mensual (ene-oct)
-    semanal = []
-    mensual = []
-    for f in archivos:
-        try:
-            # Formato semanal: "2026-11-02_a_2026-11-08.html"
-            if "_a_" in f.stem:
-                start_str, end_str = f.stem.split("_a_")
-                start_d = datetime.strptime(start_str, "%Y-%m-%d").date()
-                end_d = datetime.strptime(end_str, "%Y-%m-%d").date()
-                label = f"Semana {start_d.strftime('%d/%m')} al {end_d.strftime('%d/%m/%Y')}"
-                semanal.append(f'<li><a href="{f.name}">{label}</a></li>')
-            else:
-                # Formato mensual: "2026-11.html"
-                year, month = f.stem.split("-")
-                month_int = int(month)
-                label = f"{MESES[month_int - 1].capitalize()} {year}"
-                mensual.append(f'<li><a href="{f.name}">{label}</a></li>')
-        except (ValueError, IndexError):
-            label = f.stem
-            mensual.append(f'<li><a href="{f.name}">{label}</a></li>')
+def build_archive_index(archive_dir, client_name, agency_name, main_filename):
+    meses_es = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+                "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+    archivos = sorted(archive_dir.glob("*.html"), reverse=True)
+    archivos = [f for f in archivos if f.name != "index.html" and not f.name.startswith("_")]
 
-    semanal_html = "".join(semanal) if semanal else "<li>Sin reportes semanales aún.</li>"
-    mensual_html = "".join(mensual) if mensual else "<li>Sin reportes mensuales.</li>"
+    filas = []
+    for f in archivos:
+        slug = f.stem
+        try:
+            year, month = slug.split("-")
+            label = f"{meses_es[int(month) - 1].capitalize()} {year}"
+        except (ValueError, IndexError):
+            label = slug
+        filas.append(f'<li><a href="{f.name}">{label}</a></li>')
 
     html = f"""<!DOCTYPE html>
 <html lang="es">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Historial de reportes — {client_name}</title>
 <style>
   body{{font-family:Calibri,Arial,sans-serif;background:#FAFAF8;color:#1B2A3B;max-width:600px;margin:60px auto;padding:0 20px;}}
   h1{{font-size:22px;}}
-  h2{{font-size:16px;color:#132A3E;margin-top:30px;margin-bottom:12px;}}
-  h2:first-of-type{{margin-top:0;}}
   ul{{list-style:none;padding:0;}}
   li{{margin-bottom:10px;}}
   a{{color:#E15241;font-size:16px;text-decoration:none;}}
@@ -752,18 +763,14 @@ def build_archive_index(archive_dir, client_name, main_filename):
 </head>
 <body>
   <h1>Historial de reportes — {client_name}</h1>
-  <h2>Reportes semanales</h2>
   <ul>
-    {semanal_html}
+    {"".join(filas) if filas else "<li>Aun no hay reportes archivados.</li>"}
   </ul>
-  <h2>Reportes mensuales anteriores</h2>
-  <ul>
-    {mensual_html}
-  </ul>
-  <a class="back" href="../{main_filename}">← Volver al reporte más reciente</a>
+  <a class="back" href="../{main_filename}">← Volver al reporte mas reciente</a>
 </body>
 </html>"""
     (archive_dir / "index.html").write_text(html, encoding="utf-8")
+
 
 
 def month_bounds(year, month):
@@ -772,81 +779,87 @@ def month_bounds(year, month):
     return start, nxt - timedelta(days=1)
 
 
-def prev_month_bounds(start_str):
-    d = datetime.strptime(start_str, "%Y-%m-%d").date()
-    prev_end = d.replace(day=1) - timedelta(days=1)
-    return prev_end.replace(day=1).strftime("%Y-%m-%d"), prev_end.strftime("%Y-%m-%d")
-
-
-# ------------------------------------------------------------- reporte
-
 def build_report(config, token, account_ids, since, chart_until,
-                 kpi_start, kpi_until, kpi_period_label, write_main=True, is_weekly=None):
-    """Genera el reporte de kpi_start -> kpi_until. write_main=False se usa
-    al rellenar meses anteriores: solo guarda la copia en archivo/."""
-    monthly = fetch_monthly_insights(config, account_ids, token, since, chart_until)
-    cur = fetch_range_insights(config, account_ids, token, kpi_start, kpi_until, detailed=True)
-    p_since, p_until = prev_month_bounds(kpi_start)
-    prev = fetch_range_insights(config, account_ids, token, p_since, p_until, detailed=False)
-    insights = build_insights(cur, prev)
+                 kpi_start, kpi_until, kpi_period_label, write_main=True):
+    """Genera un reporte completo para el periodo kpi_start -> kpi_until.
+    write_main=False se usa al rellenar meses anteriores: solo guarda la
+    copia en archivo/ y no toca el reporte principal."""
+    monthly = fetch_monthly_insights(account_ids, token, since, chart_until)
+
+    range_data = fetch_range_insights(account_ids, token, kpi_start, kpi_until)
+    last_reach = range_data["reach"]
+    last_spend = range_data["spend"]
+    last_freq = range_data["freq"]
+    last_wa = range_data["whatsapp"]
+    last_leads = range_data["leads"]
+    last_calls = range_data["calls"]
+
+    top_ads = None
+    if not config.get("top_ads_per_campaign"):
+        top_ads = fetch_top_ads(
+            account_ids, token,
+            since=kpi_start, until=kpi_until,
+            attribution_windows=config.get("attribution_windows"),
+        )
+
+    cost_per_wa = (range_data["spend_wa"] / last_wa) if last_wa else 0
+    cost_per_lead = (range_data["spend_leads"] / last_leads) if last_leads else 0
+    cost_per_call = (range_data["spend_calls"] / last_calls) if last_calls else 0
+
+    kpi_since_date = datetime.strptime(kpi_start, "%Y-%m-%d")
+    kpi_until_date = datetime.strptime(kpi_until, "%Y-%m-%d")
+    period_len_days = (kpi_until_date - kpi_since_date).days + 1
+    prev_until_date = kpi_since_date - timedelta(days=1)
+    prev_since_date = prev_until_date - timedelta(days=period_len_days - 1)
+    previous_data = fetch_range_insights(
+        account_ids, token,
+        prev_since_date.strftime("%Y-%m-%d"),
+        prev_until_date.strftime("%Y-%m-%d"),
+    )
+    current_data = {"reach": last_reach, "spend": last_spend, "whatsapp": last_wa, "leads": last_leads, "calls": last_calls}
+    insights = build_insights(current_data, previous_data, top_ads=top_ads)
 
     campaigns_breakdown = None
-    if config.get("show_campaign_breakdown", True):
-        campaigns_breakdown = build_campaigns_breakdown(cur["campaign_rows"], config.get("projects", []))
+    if config.get("show_campaign_breakdown"):
+        campaigns_breakdown = fetch_campaigns_breakdown(account_ids, token, kpi_start, kpi_until)
 
     top_ads_by_campaign = None
-    if config.get("top_ads_per_campaign", True):
+    if config.get("top_ads_per_campaign"):
+        top_n_campaign = config.get("top_ads_per_campaign_count", 3)
         top_ads_by_campaign = fetch_top_ad_per_campaign(
-            account_ids, token, kpi_start, kpi_until, config.get("projects", []),
-            top_n=config.get("top_ads_per_campaign_count", 3))
+            account_ids, token, since=kpi_start, until=kpi_until,
+            attribution_windows=config.get("attribution_windows"),
+            top_n=top_n_campaign,
+        )
 
-    wa, leads, calls = cur["whatsapp"], cur["leads"], cur["calls"]
-    projects_view = [{
-        "name": p["name"],
-        "spend": f"{money(p['spend'])} MXN",
-        "reach": f"{p['reach']:,}",
-        "freq": f"{p['freq']:.1f}",
-        "whatsapp": f"{p['whatsapp']:,}",
-        "leads": f"{p['leads']:,}",
-        "calls": f"{p['calls']:,}",
-        "show_calls": p["calls"] > 0,
-        "show_wa": p["whatsapp"] > 0,
-        "show_leads": p["leads"] > 0,
-        "cost_wa": money(p["cost_wa"]) if p["cost_wa"] else "N/A",
-        "cost_lead": money(p["cost_lead"]) if p["cost_lead"] else "N/A",
-        "cost_call": money(p["cost_call"]) if p["cost_call"] else "N/A",
-        "show_recog": p["recog_reach"] > 0,
-        "recog_reach": f"{p['recog_reach']:,}",
-        "cost_1000": money(p["cost_1000"]) if p["cost_1000"] else "N/A",
-    } for p in cur["projects"]]
+    template_path = Path(__file__).parent / "template.html"
+    template = Template(template_path.read_text(encoding="utf-8"))
 
-    template = Template((Path(__file__).parent / "template.html").read_text(encoding="utf-8"))
     archive_url = "archivo/index.html" if config.get("enable_history", True) else None
-    recog_reach, recog_spend = cur["recog_reach"], cur["recog_spend"]
 
     html = template.render(
         agency_name=config.get("agency_name", "Quattro Marketing"),
         client_name=config["client_name"],
-        period_label=config.get("period_label", chart_until[:4]),
+        period_label=config.get("period_label", chart_until),
         kpi_period_label=kpi_period_label,
-        kpi_reach=f"{cur['reach']:,}",
-        kpi_spend=f"{money(cur['spend'])} MXN",
-        kpi_whatsapp=f"{wa:,}",
-        kpi_leads=f"{leads:,}",
-        kpi_frequency=f"{cur['freq']:.1f}",
-        kpi_cost_per_wa=money(cur["spend_wa"] / wa) if wa else "N/A",
-        kpi_cost_per_lead=money(cur["spend_leads"] / leads) if leads else "N/A",
-        kpi_calls=f"{calls:,}",
-        kpi_cost_per_call=money(cur["spend_calls"] / calls) if calls else "N/A",
-        show_calls=calls > 0,
-        show_recog=recog_reach > 0,
-        kpi_recog_reach=f"{recog_reach:,}",
-        kpi_cost_1000=money(recog_spend / recog_reach * 1000) if recog_reach else "N/A",
-        projects=projects_view,
-        project_names=" + ".join(p["name"] for p in config.get("projects", [])) or "todas las campañas",
-        show_projects=len(projects_view) > 0,
-        campaigns_breakdown=campaigns_breakdown,
+        kpi_reach=f"{last_reach:,}",
+        kpi_spend=f"${last_spend:,.2f} MXN",
+        kpi_whatsapp=f"{last_wa:,}",
+        kpi_leads=f"{last_leads:,}",
+        kpi_frequency=f"{last_freq:.1f}",
+        kpi_cost_per_wa=f"${cost_per_wa:,.2f}" if last_wa else "N/A",
+        kpi_cost_per_lead=f"${cost_per_lead:,.2f}" if last_leads else "N/A",
+        kpi_calls=f"{last_calls:,}",
+        kpi_cost_per_call=f"${cost_per_call:,.2f}" if last_calls else "N/A",
+        show_calls=last_calls > 0,
+        show_calls_chart=any(monthly["calls"]),
+        calls_json=json.dumps(monthly["calls"]),
+        alert_tag=None,
+        alert_text=None,
+        top_ads_whatsapp=(top_ads["whatsapp"] if top_ads else []),
+        top_ads_leads=(top_ads["leads"] if top_ads else []),
         top_ads_by_campaign=top_ads_by_campaign,
+        campaigns_breakdown=campaigns_breakdown,
         insights=insights,
         archive_url=archive_url,
         months_json=json.dumps(monthly["months"]),
@@ -855,14 +868,10 @@ def build_report(config, token, account_ids, since, chart_until,
         freq_json=json.dumps(monthly["freq"]),
         whatsapp_json=json.dumps(monthly["whatsapp"]),
         leads_json=json.dumps(monthly["leads"]),
-        calls_json=json.dumps(monthly["calls"]),
-        show_calls_chart=any(monthly["calls"]),
-        projects_series_json=json.dumps(monthly["projects_series"], ensure_ascii=False),
-        projects_legend=monthly["projects_series"],
         generated_date=date.today().strftime("%d/%m/%Y"),
     )
 
-    output_dir = Path(__file__).parent / config.get("output_dir", "docs")
+    output_dir = Path(__file__).parent / config.get("output_dir", "output")
     output_dir.mkdir(exist_ok=True, parents=True)
     main_filename = config.get("output_filename", "dashboard.html")
     if write_main:
@@ -872,21 +881,10 @@ def build_report(config, token, account_ids, since, chart_until,
     if archive_url:
         archive_dir = output_dir / "archivo"
         archive_dir.mkdir(exist_ok=True, parents=True)
-        start_date = datetime.strptime(kpi_start, "%Y-%m-%d").date()
-        end_date = datetime.strptime(kpi_until, "%Y-%m-%d").date()
-        # Si is_weekly no se especifica, lo calcula del mes
-        weekly = is_weekly if is_weekly is not None else (start_date.month >= 11)
-        if weekly:
-            filename = f"{start_date.strftime('%Y-%m-%d')}_a_{end_date.strftime('%Y-%m-%d')}.html"
-        else:
-            filename = f"{kpi_start[:7]}.html"
-        (archive_dir / filename).write_text(html, encoding="utf-8")
+        slug = kpi_start[:7]
+        (archive_dir / f"{slug}.html").write_text(html, encoding="utf-8")
         fix_archive_links(archive_dir)
-        build_archive_index(archive_dir, config["client_name"], main_filename)
-
-
-def month_has_data(account_ids, token, start, end):
-    return fetch_account_totals(account_ids, token, start, end)["spend"] > 0
+        build_archive_index(archive_dir, config["client_name"], config.get("agency_name", ""), main_filename)
 
 
 def main():
@@ -902,58 +900,59 @@ def main():
     until = config["until"]
     if str(until).strip().lower() == "today":
         until = date.today().strftime("%Y-%m-%d")
-    until_date = datetime.strptime(until, "%Y-%m-%d").date()
+
+    until_date = datetime.strptime(until, "%Y-%m-%d")
+    meses_es = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+                "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
 
     print(f"Jalando datos de {', '.join(account_ids)}...")
 
-    # Para KPI y backfill, necesito dos cálculos distintos
-    # kpi: si noviembre+, última SEMANA completa; si antes, último MES completo
-    # backfill: siempre genero meses hasta octubre, luego noviembre+ se generan semanales en main()
-    
-    if until_date.month >= 11:
-        # Última semana completa (lunes a domingo) de este mes/año
-        days_since_sunday = (until_date.weekday() + 1) % 7  # 0=domingo, 1=lunes, ..., 6=sábado
-        if days_since_sunday == 0:  # Si hoy es domingo
-            last_sunday = until_date
+    period_days = config.get("period_days")
+    if period_days:
+        kpi_start = (until_date - timedelta(days=period_days - 1)).strftime("%Y-%m-%d")
+        kpi_since_date = datetime.strptime(kpi_start, "%Y-%m-%d")
+        if kpi_since_date.month == until_date.month and kpi_since_date.year == until_date.year:
+            label = (f"{kpi_since_date.day} al {until_date.day} de "
+                     f"{meses_es[until_date.month - 1]} {until_date.year}")
         else:
-            last_sunday = until_date - timedelta(days=days_since_sunday)
-        last_monday = last_sunday - timedelta(days=6)
-        kpi_start = last_monday.strftime("%Y-%m-%d")
-        kpi_until = last_sunday.strftime("%Y-%m-%d")
-        label = f"{last_monday.strftime('%d/%m')} al {last_sunday.strftime('%d/%m/%Y')}"
+            same_year = kpi_since_date.year == until_date.year
+            start_txt = f"{kpi_since_date.day} de {meses_es[kpi_since_date.month - 1]}"
+            if not same_year:
+                start_txt += f" {kpi_since_date.year}"
+            end_txt = f"{until_date.day} de {meses_es[until_date.month - 1]} {until_date.year}"
+            label = f"{start_txt} al {end_txt}"
+        kpi_until = until
     else:
-        # Mes completo (enero-octubre)
-        last_end = until_date.replace(day=1) - timedelta(days=1)
-        kpi_start = last_end.replace(day=1).strftime("%Y-%m-%d")
-        kpi_until = last_end.strftime("%Y-%m-%d")
-        label = f"{MESES[last_end.month - 1]} {last_end.year}"
+        first_of_this_month = until_date.replace(day=1)
+        last_month_end_date = first_of_this_month - timedelta(days=1)
+        kpi_start = last_month_end_date.replace(day=1).strftime("%Y-%m-%d")
+        kpi_until = last_month_end_date.strftime("%Y-%m-%d")
+        label = f"{meses_es[last_month_end_date.month - 1]} {last_month_end_date.year}"
 
-    # Rellenar meses anteriores (solo enero-octubre en archivo/)
+    # Rellenar meses anteriores (solo los que aun no existen en archivo/).
     backfill_from = config.get("backfill_from")
-    if backfill_from:
-        archive_dir = Path(__file__).parent / config.get("output_dir", "docs") / "archivo"
+    if backfill_from and not period_days:
+        archive_dir = Path(__file__).parent / config.get("output_dir", "output") / "archivo"
         archive_dir.mkdir(exist_ok=True, parents=True)
         marker = archive_dir / "_version.html"
         marker_text = marker.read_text(encoding="utf-8") if marker.exists() else ""
         force = f"backfill v{BACKFILL_VERSION}" not in marker_text
         if force:
-            print("Generando todo el historial (primera vez o cambio de version del calculo)...")
+            print("Regenerando todo el historial (cambio de version del calculo)...")
         cur = datetime.strptime(backfill_from[:7] + "-01", "%Y-%m-%d").date()
-        # Último mes a generar en backfill: octubre (nunca noviembre+, que se generan como semanales en main)
-        # Así que last_full siempre es el 1 de noviembre del año actual
-        last_full = date(until_date.year, 11, 1)
-        while cur < last_full:
+        last_full = datetime.strptime(kpi_start, "%Y-%m-%d").date()
+        while cur.month < 11 and cur < last_full:  # Backfill solo enero-octubre; nov+ es semanal
             slug = cur.strftime("%Y-%m")
-            start, end = month_bounds(cur.year, cur.month)
             if (archive_dir / f"{slug}.html").exists() and not force:
                 print(f"Archivo {slug} ya existe, se omite.")
-            elif not month_has_data(account_ids, token, start.isoformat(), end.isoformat()):
-                print(f"{slug}: sin inversion en Meta, no se genera pagina.")
             else:
+                start, end = month_bounds(cur.year, cur.month)
                 print(f"Generando archivo de {slug}...")
-                build_report(config, token, account_ids, since, end.isoformat(),
-                             start.isoformat(), end.isoformat(),
-                             f"{MESES[cur.month - 1]} {cur.year}", write_main=False, is_weekly=False)
+                build_report(
+                    config, token, account_ids, since, end.strftime("%Y-%m-%d"),
+                    start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"),
+                    f"{meses_es[cur.month - 1]} {cur.year}", write_main=False,
+                )
             cur = date(cur.year + (cur.month == 12), (cur.month % 12) + 1, 1)
         marker.write_text(f"<!-- backfill v{BACKFILL_VERSION} -->", encoding="utf-8")
 

@@ -21,7 +21,7 @@ GRAPH_API_VERSION = "v25.0"
 GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 WA_ACTION = "onsite_conversion.messaging_conversation_started_7d"
 # Subir este numero fuerza a regenerar UNA vez todos los meses del historial.
-BACKFILL_VERSION = "5"
+BACKFILL_VERSION = "6"
 
 
 def get_access_token():
@@ -736,15 +736,67 @@ def build_archive_index(archive_dir, client_name, agency_name, main_filename):
     archivos = sorted(archive_dir.glob("*.html"), reverse=True)
     archivos = [f for f in archivos if f.name != "index.html" and not f.name.startswith("_")]
 
-    filas = []
+    # Separar mensuales de semanales
+    mensuales = {}  # {year-month: filename}
+    semanales = []  # [(year-month, filename)]
+
     for f in archivos:
         slug = f.stem
+        # Detectar si es mensual (YYYY-MM) o semanal (YYYY-MM-DD_a_YYYY-MM-DD)
+        if "_a_" in slug:
+            # Es semanal: extraer mes de la fecha inicial
+            try:
+                fecha_inicio = slug.split("_a_")[0]  # YYYY-MM-DD
+                year_month = fecha_inicio[:7]  # YYYY-MM
+                semanales.append((year_month, f.name, fecha_inicio))
+            except (ValueError, IndexError):
+                semanales.append((None, f.name, slug))
+        else:
+            # Es mensual: YYYY-MM
+            try:
+                parts = slug.split("-")
+                if len(parts) == 2:
+                    year, month = parts
+                    year_month = slug
+                    mensuales[year_month] = f.name
+            except (ValueError, IndexError):
+                pass
+
+    # Construir HTML
+    filas = []
+
+    # Mostrar mensuales ordenados (descendente por año-mes)
+    for year_month in sorted(mensuales.keys(), reverse=True):
+        filename = mensuales[year_month]
         try:
-            year, month = slug.split("-")
+            year, month = year_month.split("-")
             label = f"{meses_es[int(month) - 1].capitalize()} {year}"
+            filas.append(f'<h3 style="margin-top:20px;margin-bottom:10px;color:#132A3E;font-size:16px;">{label}</h3>')
+            filas.append(f'<ul style="margin:0;padding-left:20px;"><li style="margin-bottom:8px;"><a href="{filename}">{label}</a></li></ul>')
         except (ValueError, IndexError):
-            label = slug
-        filas.append(f'<li><a href="{f.name}">{label}</a></li>')
+            filas.append(f'<li><a href="{filename}">{year_month}</a></li>')
+
+    # Mostrar semanales agrupados por mes (solo si existen)
+    semanales_por_mes = {}
+    for year_month, filename, fecha_inicio in semanales:
+        if year_month:
+            if year_month not in semanales_por_mes:
+                semanales_por_mes[year_month] = []
+            semanales_por_mes[year_month].append((filename, fecha_inicio))
+
+    if semanales_por_mes:
+        for year_month in sorted(semanales_por_mes.keys(), reverse=True):
+            try:
+                year, month = year_month.split("-")
+                label = f"{meses_es[int(month) - 1].capitalize()} {year}"
+                filas.append(f'<h3 style="margin-top:20px;margin-bottom:10px;color:#132A3E;font-size:16px;">{label}</h3>')
+                filas.append('<ul style="margin:0;padding-left:20px;">')
+                # Ordenar semanales de este mes (descendente por fecha)
+                for filename, _ in sorted(semanales_por_mes[year_month], key=lambda x: x[1], reverse=True):
+                    filas.append(f'<li style="margin-bottom:8px;"><a href="{filename}">{filename}</a></li>')
+                filas.append('</ul>')
+            except (ValueError, IndexError):
+                pass
 
     html = f"""<!DOCTYPE html>
 <html lang="es">
@@ -754,8 +806,9 @@ def build_archive_index(archive_dir, client_name, agency_name, main_filename):
 <style>
   body{{font-family:Calibri,Arial,sans-serif;background:#FAFAF8;color:#1B2A3B;max-width:600px;margin:60px auto;padding:0 20px;}}
   h1{{font-size:22px;}}
-  ul{{list-style:none;padding:0;}}
-  li{{margin-bottom:10px;}}
+  h3{{margin-top:20px;margin-bottom:10px;color:#132A3E;font-size:16px;}}
+  ul{{list-style:none;padding-left:20px;margin:0;}}
+  li{{margin-bottom:8px;}}
   a{{color:#E15241;font-size:16px;text-decoration:none;}}
   a:hover{{text-decoration:underline;}}
   .back{{margin-top:30px;display:inline-block;font-size:13px;color:#63707D;}}
@@ -763,9 +816,7 @@ def build_archive_index(archive_dir, client_name, agency_name, main_filename):
 </head>
 <body>
   <h1>Historial de reportes — {client_name}</h1>
-  <ul>
-    {"".join(filas) if filas else "<li>Aun no hay reportes archivados.</li>"}
-  </ul>
+  {"".join(filas) if filas else "<p>Aun no hay reportes archivados.</p>"}
   <a class="back" href="../{main_filename}">← Volver al reporte mas reciente</a>
 </body>
 </html>"""

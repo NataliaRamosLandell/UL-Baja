@@ -934,14 +934,14 @@ def main():
             last_monday = last_sunday - timedelta(days=6)
             kpi_start = last_monday.strftime("%Y-%m-%d")
             kpi_until = last_sunday.strftime("%Y-%m-%d")
-            label = f"la semana {last_monday.strftime('%d/%m')} al {last_sunday.strftime('%d/%m/%Y')}"
+            label = f"de la semana {last_monday.strftime('%d/%m')} al {last_sunday.strftime('%d/%m/%Y')}"
         else:
             # Mes anterior completo (enero a octubre)
             first_of_this_month = until_date.replace(day=1)
             last_month_end_date = first_of_this_month - timedelta(days=1)
             kpi_start = last_month_end_date.replace(day=1).strftime("%Y-%m-%d")
             kpi_until = last_month_end_date.strftime("%Y-%m-%d")
-            label = f"Mes de {meses_es[last_month_end_date.month - 1]} {last_month_end_date.year}"
+            label = f"del mes de {meses_es[last_month_end_date.month - 1]} {last_month_end_date.year}"
 
     # Rellenar meses anteriores (solo los que aun no existen en archivo/).
     backfill_from = config.get("backfill_from")
@@ -965,7 +965,7 @@ def main():
                 build_report(
                     config, token, account_ids, since, end.strftime("%Y-%m-%d"),
                     start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"),
-                    f"Mes de {meses_es[cur.month - 1]} {cur.year}", write_main=False,
+                    f"del mes de {meses_es[cur.month - 1]} {cur.year}", write_main=False,
                 )
             cur = date(cur.year + (cur.month == 12), (cur.month % 12) + 1, 1)
         marker.write_text(f"<!-- backfill v{BACKFILL_VERSION} -->", encoding="utf-8")

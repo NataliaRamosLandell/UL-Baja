@@ -21,7 +21,7 @@ GRAPH_API_VERSION = "v25.0"
 GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 WA_ACTION = "onsite_conversion.messaging_conversation_started_7d"
 # Subir este numero fuerza a regenerar UNA vez todos los meses del historial.
-BACKFILL_VERSION = "6"
+BACKFILL_VERSION = "7"
 
 
 def get_access_token():
@@ -737,8 +737,11 @@ def build_archive_index(archive_dir, client_name, agency_name, main_filename):
     archivos = [f for f in archivos if f.name != "index.html" and not f.name.startswith("_")]
 
     # Separar mensuales de semanales
-    mensuales = {}  # {year-month: filename}
-    semanales = []  # [(year-month, filename)]
+    mensuales_items = []  # [(year_month, filename, label)]
+    semanales_items = []  # [(fecha_inicio, filename, label)]
+
+    today = date.today()
+    current_month = f"{today.year:04d}-{today.month:02d}"
 
     for f in archivos:
         slug = f.stem
@@ -748,9 +751,23 @@ def build_archive_index(archive_dir, client_name, agency_name, main_filename):
             try:
                 fecha_inicio = slug.split("_a_")[0]  # YYYY-MM-DD
                 year_month = fecha_inicio[:7]  # YYYY-MM
-                semanales.append((year_month, f.name, fecha_inicio))
-            except (ValueError, IndexError):
-                semanales.append((None, f.name, slug))
+
+                # Solo mostrar semanales del mes ACTUAL
+                if year_month == current_month:
+                    fecha_fin = slug.split("_a_")[1]  # YYYY-MM-DD
+
+                    # Generar label amigable: "Semana del X de mes al Y de mes YYYY"
+                    inicio = datetime.strptime(fecha_inicio, "%Y-%m-%d").date()
+                    fin = datetime.strptime(fecha_fin, "%Y-%m-%d").date()
+
+                    if inicio.month == fin.month:
+                        label = f"Semana del {inicio.day} al {fin.day} de {meses_es[fin.month - 1]} {fin.year}"
+                    else:
+                        label = f"Semana del {inicio.day} de {meses_es[inicio.month - 1]} al {fin.day} de {meses_es[fin.month - 1]} {fin.year}"
+
+                    semanales_items.append((fecha_inicio, f.name, label))
+            except (ValueError, IndexError, AttributeError):
+                pass
         else:
             # Es mensual: YYYY-MM
             try:
@@ -758,45 +775,33 @@ def build_archive_index(archive_dir, client_name, agency_name, main_filename):
                 if len(parts) == 2:
                     year, month = parts
                     year_month = slug
-                    mensuales[year_month] = f.name
+                    label = f"{meses_es[int(month) - 1].capitalize()} {year}"
+                    mensuales_items.append((year_month, f.name, label))
             except (ValueError, IndexError):
                 pass
+
+    # Ordenar
+    semanales_items.sort(key=lambda x: x[0], reverse=True)  # Por fecha descendente
+    mensuales_items.sort(key=lambda x: x[0], reverse=True)  # Por año-mes descendente
 
     # Construir HTML
     filas = []
 
-    # Mostrar mensuales ordenados (descendente por año-mes)
-    for year_month in sorted(mensuales.keys(), reverse=True):
-        filename = mensuales[year_month]
-        try:
-            year, month = year_month.split("-")
-            label = f"{meses_es[int(month) - 1].capitalize()} {year}"
-            filas.append(f'<h3 style="margin-top:20px;margin-bottom:10px;color:#132A3E;font-size:16px;">{label}</h3>')
-            filas.append(f'<ul style="margin:0;padding-left:20px;"><li style="margin-bottom:8px;"><a href="{filename}">{label}</a></li></ul>')
-        except (ValueError, IndexError):
-            filas.append(f'<li><a href="{filename}">{year_month}</a></li>')
+    # Mostrar semanales si hay
+    if semanales_items:
+        filas.append('<h2 style="color:#63707D;font-size:16px;font-weight:normal;margin-top:0;margin-bottom:15px;">Reportes semanales</h2>')
+        filas.append('<ul style="list-style:none;margin:0;padding:0;">')
+        for _, filename, label in semanales_items:
+            filas.append(f'<li style="margin-bottom:10px;"><a href="{filename}">{label}</a></li>')
+        filas.append('</ul>')
 
-    # Mostrar semanales agrupados por mes (solo si existen)
-    semanales_por_mes = {}
-    for year_month, filename, fecha_inicio in semanales:
-        if year_month:
-            if year_month not in semanales_por_mes:
-                semanales_por_mes[year_month] = []
-            semanales_por_mes[year_month].append((filename, fecha_inicio))
-
-    if semanales_por_mes:
-        for year_month in sorted(semanales_por_mes.keys(), reverse=True):
-            try:
-                year, month = year_month.split("-")
-                label = f"{meses_es[int(month) - 1].capitalize()} {year}"
-                filas.append(f'<h3 style="margin-top:20px;margin-bottom:10px;color:#132A3E;font-size:16px;">{label}</h3>')
-                filas.append('<ul style="margin:0;padding-left:20px;">')
-                # Ordenar semanales de este mes (descendente por fecha)
-                for filename, _ in sorted(semanales_por_mes[year_month], key=lambda x: x[1], reverse=True):
-                    filas.append(f'<li style="margin-bottom:8px;"><a href="{filename}">{filename}</a></li>')
-                filas.append('</ul>')
-            except (ValueError, IndexError):
-                pass
+    # Mostrar mensuales
+    if mensuales_items:
+        filas.append('<h2 style="color:#63707D;font-size:16px;font-weight:normal;margin-top:30px;margin-bottom:15px;">Reportes mensuales</h2>')
+        filas.append('<ul style="list-style:none;margin:0;padding:0;">')
+        for _, filename, label in mensuales_items:
+            filas.append(f'<li style="margin-bottom:10px;"><a href="{filename}">{label}</a></li>')
+        filas.append('</ul>')
 
     html = f"""<!DOCTYPE html>
 <html lang="es">
@@ -805,10 +810,11 @@ def build_archive_index(archive_dir, client_name, agency_name, main_filename):
 <title>Historial de reportes — {client_name}</title>
 <style>
   body{{font-family:Calibri,Arial,sans-serif;background:#FAFAF8;color:#1B2A3B;max-width:600px;margin:60px auto;padding:0 20px;}}
-  h1{{font-size:22px;}}
-  h3{{margin-top:20px;margin-bottom:10px;color:#132A3E;font-size:16px;}}
-  ul{{list-style:none;padding-left:20px;margin:0;}}
-  li{{margin-bottom:8px;}}
+  h1{{font-size:22px;margin-bottom:30px;}}
+  h2{{color:#63707D;font-size:16px;font-weight:normal;margin-top:30px;margin-bottom:15px;}}
+  h2:first-of-type{{margin-top:0;}}
+  ul{{list-style:none;margin:0;padding:0;}}
+  li{{margin-bottom:10px;}}
   a{{color:#E15241;font-size:16px;text-decoration:none;}}
   a:hover{{text-decoration:underline;}}
   .back{{margin-top:30px;display:inline-block;font-size:13px;color:#63707D;}}

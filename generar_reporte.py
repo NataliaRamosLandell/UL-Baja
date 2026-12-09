@@ -21,7 +21,7 @@ GRAPH_API_VERSION = "v25.0"
 GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 WA_ACTION = "onsite_conversion.messaging_conversation_started_7d"
 # Subir este numero fuerza a regenerar UNA vez todos los meses del historial.
-BACKFILL_VERSION = "2"
+BACKFILL_VERSION = "3"
 
 
 def get_access_token():
